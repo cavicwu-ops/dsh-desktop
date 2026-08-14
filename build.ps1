@@ -57,8 +57,14 @@ if (-not $nodeExe) { throw "node.exe not found on PATH" }
 Write-Host "==> Generating icon" -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $assets | Out-Null
 Push-Location $src
-go run ./icon $assets
-if ($LASTEXITCODE -ne 0) { throw "icon generation failed" }
+$env:NODE_PATH = Join-Path $appDir 'node_modules'
+$favicon = Join-Path $appDir 'node_modules\@deepseek-ai\dsh-web-frontend\dist\favicon.svg'
+if (Test-Path $favicon) {
+    node (Join-Path $root 'tools\render-icon.cjs') $favicon $assets
+    if ($LASTEXITCODE -ne 0) { throw "icon generation failed" }
+} else {
+    Write-Host "    favicon.svg not found; using committed icon assets" -ForegroundColor Yellow
+}
 
 Write-Host "==> Building launcher and uninstaller" -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $payload, $outDir | Out-Null

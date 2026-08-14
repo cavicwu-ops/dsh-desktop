@@ -1,0 +1,70 @@
+// Render the DeepSeek whale logo (from the dsh web frontend favicon.svg) into
+// the app icon assets: a 512px source PNG (for go-winres) and a multi-size ICO
+// (for the desktop/tray icon).
+//
+// Usage:  node tools/render-icon.cjs <favicon.svg> <outDir>
+//
+// Depends on `sharp`, which is already present under app/node_modules.
+const fs = require('fs');
+const path = require('path');
+const sharp = require('sharp');
+
+const ICO_SIZES = [256, 64, 48, 32, 16];
+const BLUE = '#4D6BFE'; // DeepSeek brand blue
+
+async function render(svgSource, size) {
+  let svg = fs.readFileSync(svgSource, 'utf8');
+  // Fill the whale in DeepSeek blue (drop the prefers-color-scheme media query).
+  svg = svg.replace(/<style>[\s\S]*?<\/style>/, `<style>path { fill: ${BLUE}; }</style>`);
+  // Rasterize at the exact target size (no upscale blur).
+  svg = svg.replace(/width="[^"]*"/, `width="${size}"`).replace(/height="[^"]*"/, `height="${size}"`);
+  return sharp(Buffer.from(svg)).png().toBuffer();
+}
+
+function packIco(entries) {
+  const count = entries.length;
+  const header = Buffer.alloc(6 + 16 * count);
+  header.writeUInt16LE(0, 0); // reserved
+  header.writeUInt16LE(1, 2); // type: icon
+  header.writeUInt16LE(count, 4);
+  let offset = 6 + 16 * count;
+  const blobs = [];
+  entries.forEach((e, i) => {
+    const o = 6 + 16 * i;
+    const dim = e.size === 256 ? 0 : e.size; // 256 is stored as 0 per ICO spec
+    header.writeUInt8(dim, o);
+    header.writeUInt8(dim, o + 1);
+    header.writeUInt8(0, o + 2); // color count
+    header.writeUInt8(0, o + 3); // reserved
+    header.writeUInt16LE(1, o + 4); // planes
+    header.writeUInt16LE(32, o + 6); // bit count
+    header.writeUInt32LE(e.buf.length, o + 8);
+    header.writeUInt32LE(offset, o + 12);
+    blobs.push(e.buf);
+    offset += e.buf.length;
+  });
+  return Buffer.concat([header, ...blobs]);
+}
+
+async function main() {
+  const svgSource = process.argv[2];
+  const outDir = process.argv[3];
+  if (!svgSource || !outDir) {
+    console.error('usage: node render-icon.cjs <favicon.svg> <outDir>');
+    process.exit(1);
+  }
+  fs.mkdirSync(outDir, { recursive: true });
+
+  const big = await render(svgSource, 512);
+  fs.writeFileSync(path.join(outDir, 'DeepSeekHarness.png'), big);
+
+  const entries = [];
+  for (const s of ICO_SIZES) {
+    entries.push({ size: s, buf: await render(svgSource, s) });
+  }
+  fs.writeFileSync(path.join(outDir, 'DeepSeekHarness.ico'), packIco(entries));
+
+  console.log(`wrote DeepSeekHarness.png (512) and DeepSeekHarness.ico (${ICO_SIZES.join('/')})`);
+}
+
+main().catch((e) => { console.error(e); process.exit(1); });

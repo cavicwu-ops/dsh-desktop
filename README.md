@@ -64,12 +64,13 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ```
 dsh-desktop/
 ├─ app/                # npm install @deepseek-ai/dsh 的目标目录（构建输入）
-├─ assets/             # 生成的图标与「README.txt」
+├─ assets/             # 应用图标（DeepSeek 鲸鱼标）与「README.txt」
 ├─ src/
-│  ├─ icon/            # 图标生成器（Go）
 │  ├─ launcher/        # 启动器（Go，托盘图标）
 │  ├─ installer/       # 安装器（Go，内嵌 payload.zip）
 │  └─ uninstall/       # 卸载器（Go）
+├─ tools/
+│  └─ render-icon.cjs  # 从 dsh 前端 favicon.svg 渲染应用图标（Node + sharp）
 ├─ build.ps1           # 一键打包脚本
 └─ output/             # 成品 Setup.exe
 ```
