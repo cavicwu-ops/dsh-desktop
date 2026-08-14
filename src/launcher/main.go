@@ -90,8 +90,9 @@ const (
 	tpmReturnCmd   = 0x100
 	tpmNonNotify   = 0x80
 
-	menuOpen = 1
-	menuQuit = 2
+	menuOpen  = 1
+	menuCheck = 2
+	menuQuit  = 3
 )
 
 type wndClassExW struct {
@@ -389,13 +390,15 @@ func migrateOldDataDir() {
 // ---------------------------------------------------------------------------
 
 var (
-	activePID  int
-	activeLog  *log.Logger
-	activeIcon windows.Handle
-	trayHWND   windows.HWND
+	activePID    int
+	activeLog    *log.Logger
+	activeIcon   windows.Handle
+	trayHWND     windows.HWND
+	activeAppDir string
 )
 
 func runTray(appDir string, pid int, exited <-chan struct{}, logger *log.Logger) {
+	activeAppDir = appDir
 	activePID = pid
 	activeLog = logger
 
@@ -513,6 +516,10 @@ func wndProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
 		switch uint32(wp) {
 		case menuOpen:
 			_ = openBrowser(baseURL)
+		case menuCheck:
+			// Run the network update flow off the message loop so the tray
+			// stays responsive during the download.
+			go checkForUpdates(activeAppDir)
 		case menuQuit:
 			quitTray()
 		}
@@ -540,6 +547,7 @@ func showTrayMenu() {
 		return
 	}
 	procAppendMenuW.Call(menu, mfString, menuOpen, uintptr(unsafe.Pointer(utf16("打开 DeepSeek Harness"))))
+	procAppendMenuW.Call(menu, mfString, menuCheck, uintptr(unsafe.Pointer(utf16("检查更新"))))
 	procAppendMenuW.Call(menu, mfSeparator, 0, 0)
 	procAppendMenuW.Call(menu, mfString, menuQuit, uintptr(unsafe.Pointer(utf16("退出"))))
 

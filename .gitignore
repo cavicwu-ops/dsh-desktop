@@ -16,3 +16,6 @@
 
 # Debugging screenshots / temporary artifacts
 /assets/ScreenShot.png
+
+# Go build artifacts (e.g. go build ./launcher writes launcher.exe into src/)
+/src/*.exe

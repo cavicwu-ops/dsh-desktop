@@ -122,13 +122,18 @@ if (Test-Path $distDir) {
     $indexHtml = Join-Path $distDir 'index.html'
     if (Test-Path $indexHtml) {
         $html = Get-Content $indexHtml -Raw
+        # Replace the SVG favicon link with high-res PNG links so Chrome can't
+        # fall back to its stale cached SVG icon (PNG URLs are new -> no cache).
         $old = '<link rel="icon" type="image/svg+xml" href="/favicon.svg" />'
-        $new = $old + "`r`n    " + '<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />' + "`r`n    " + '<link rel="icon" type="image/png" sizes="512x512" href="/icon-512.png" />'
+        $new = '<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />' + "`r`n    " + '<link rel="icon" type="image/png" sizes="512x512" href="/icon-512.png" />'
         $html = $html.Replace($old, $new)
         Set-Content $indexHtml -Value $html -NoNewline
     }
     Write-Host "    swapped web favicon + manifest + PNG icons" -ForegroundColor Cyan
 }
+
+# version.json: machine-readable version read by the launcher for update checks.
+Set-Content (Join-Path $payload 'version.json') -Value ('{"version":"' + $version + '"}') -Encoding ASCII
 
 Write-Host "==> Compressing payload" -ForegroundColor Cyan
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
@@ -144,6 +149,32 @@ Make-Res 'installer' 'DeepSeek Harness Setup' "DeepSeekHarness-Setup-$version.ex
 go build -trimpath -ldflags "-s -w -H=windowsgui" -o $setupPath ./installer
 if ($LASTEXITCODE -ne 0) { throw "installer build failed" }
 Pop-Location
+
+# Runtime update package (P2): just the trimmed node_modules (node_modules/ at
+# the zip root), for the in-place update path. Hosted alongside the Setup.exe;
+# lets a running install update the dsh runtime without a full re-setup.
+Write-Host "==> Building runtime update package" -ForegroundColor Cyan
+$runtimeZip = Join-Path $outDir 'runtime-update.zip'
+if (Test-Path $runtimeZip) { Remove-Item $runtimeZip -Force }
+& tar.exe -a -c -f $runtimeZip -C (Join-Path $payload 'app') node_modules
+if ($LASTEXITCODE -ne 0) { throw "runtime zip creation failed" }
+$runtimeMB = [math]::Round((Get-Item $runtimeZip).Length / 1MB, 1)
+Write-Host "    runtime-update.zip: $runtimeMB MB"
+
+# manifest.json: what the launcher's "检查更新" downloads. The URLs are
+# placeholders — fill in your real release host before distributing. The SHA256
+# values are computed here so they always match this build.
+Write-Host "==> Writing manifest.json" -ForegroundColor Cyan
+$setupHash   = (Get-FileHash $setupPath  -Algorithm SHA256).Hash.ToLower()
+$runtimeHash = (Get-FileHash $runtimeZip -Algorithm SHA256).Hash.ToLower()
+$manifest = @{
+    version = $version
+    notes   = ''
+    full    = @{ url = "https://example.com/deepseek-harness/DeepSeekHarness-Setup-$version.exe"; sha256 = $setupHash }
+    runtime = @{ url = "https://example.com/deepseek-harness/runtime-update.zip"; sha256 = $runtimeHash }
+} | ConvertTo-Json -Depth 3
+Set-Content (Join-Path $outDir 'manifest.json') -Value $manifest -Encoding ASCII
+Write-Host "    manifest.json written (version $version)"
 
 # Clean up the staging payload dir in the background so Defender's on-access
 # scan of the large node_modules tree doesn't block the build from finishing.
