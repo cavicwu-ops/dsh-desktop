@@ -28,9 +28,9 @@ import (
 
 const (
 	// updateManifestURL is the remote manifest.json advertising the latest
-	// version. Configure it to your real release host (e.g. a GitHub Releases
-	// raw URL) before distributing. Left as-is, "检查更新" fails gracefully.
-	updateManifestURL = "https://example.com/deepseek-harness/manifest.json"
+	// version. It points at the "latest" release asset, so it always resolves
+	// to the newest published version without changing this constant.
+	updateManifestURL = "https://github.com/cavicwu-ops/dsh-desktop/releases/latest/download/manifest.json"
 
 	versionFileName = "version.json"
 )

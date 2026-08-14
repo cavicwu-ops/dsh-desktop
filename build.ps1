@@ -161,17 +161,18 @@ if ($LASTEXITCODE -ne 0) { throw "runtime zip creation failed" }
 $runtimeMB = [math]::Round((Get-Item $runtimeZip).Length / 1MB, 1)
 Write-Host "    runtime-update.zip: $runtimeMB MB"
 
-# manifest.json: what the launcher's "检查更新" downloads. The URLs are
-# placeholders — fill in your real release host before distributing. The SHA256
-# values are computed here so they always match this build.
+# manifest.json: what the launcher's "检查更新" downloads. Assets live on GitHub
+# Releases; the "latest/download" URLs always resolve to the newest release. The
+# SHA256 values are computed here so they always match this build.
 Write-Host "==> Writing manifest.json" -ForegroundColor Cyan
+$releaseBase = "https://github.com/cavicwu-ops/dsh-desktop/releases/latest/download"
 $setupHash   = (Get-FileHash $setupPath  -Algorithm SHA256).Hash.ToLower()
 $runtimeHash = (Get-FileHash $runtimeZip -Algorithm SHA256).Hash.ToLower()
 $manifest = @{
     version = $version
     notes   = ''
-    full    = @{ url = "https://example.com/deepseek-harness/DeepSeekHarness-Setup-$version.exe"; sha256 = $setupHash }
-    runtime = @{ url = "https://example.com/deepseek-harness/runtime-update.zip"; sha256 = $runtimeHash }
+    full    = @{ url = "$releaseBase/DeepSeekHarness-Setup-$version.exe"; sha256 = $setupHash }
+    runtime = @{ url = "$releaseBase/runtime-update.zip"; sha256 = $runtimeHash }
 } | ConvertTo-Json -Depth 3
 Set-Content (Join-Path $outDir 'manifest.json') -Value $manifest -Encoding ASCII
 Write-Host "    manifest.json written (version $version)"
