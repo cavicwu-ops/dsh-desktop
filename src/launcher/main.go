@@ -204,6 +204,11 @@ func main() {
 	}
 	logger.Printf("server started (pid %d)", cmd.Process.Pid)
 
+	// Safety net: if this launcher exits by any path other than the tray "退出"
+	// action (which already calls killTree), make sure the node server we spawned
+	// does not leak and keep holding port 3080. Covers external kills / crashes.
+	defer func() { _ = killTree(cmd.Process.Pid) }()
+
 	exited := make(chan struct{})
 	go func() {
 		if err := cmd.Wait(); err != nil {

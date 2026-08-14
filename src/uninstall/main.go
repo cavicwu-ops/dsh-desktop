@@ -99,9 +99,30 @@ func scheduleDirRemoval(target string) error {
 }
 
 func killApp() {
-	cmd := exec.Command("taskkill", "/IM", exeName, "/F")
+	// Stop any running instance AND its entire process tree. The /T flag is
+	// essential: the launcher spawns a `node …/dsh/lib/bin.js web` child that
+	// holds port 3080. A plain `taskkill /IM DeepSeekHarness.exe` leaves that
+	// node process orphaned, so the next launch fails with EADDRINUSE.
+	cmd := exec.Command("taskkill", "/IM", exeName, "/T", "/F")
 	cmd.SysProcAttr = &windows.SysProcAttr{HideWindow: true}
 	_ = cmd.Run()
+
+	// Also clean up any node server orphaned by a previous run (e.g. the launcher
+	// was terminated before it could tear the server down). Match by command line
+	// so unrelated node.exe processes are left alone.
+	killOrphanedServer()
+}
+
+// killOrphanedServer terminates node.exe processes hosting the dsh web server,
+// identified by their command line. This catches the case where the launcher
+// already exited but its node child is still bound to port 3080.
+func killOrphanedServer() {
+	script := `Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" | ` +
+		`Where-Object { $_.CommandLine -like '*dsh\lib\bin.js web*' } | ` +
+		`ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`
+	c := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script)
+	c.SysProcAttr = &windows.SysProcAttr{HideWindow: true}
+	_ = c.Run()
 }
 
 func runPowerShellScript(script string, args ...string) error {

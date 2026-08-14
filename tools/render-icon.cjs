@@ -1,8 +1,12 @@
-// Render the DeepSeek whale logo (from the dsh web frontend favicon.svg) into
-// the app icon assets: a 512px source PNG (for go-winres) and a multi-size ICO
-// (for the desktop/tray icon).
+// Render the DeepSeek whale logo (passed as <source.svg>) into the app icon
+// assets: a 512px source PNG (for go-winres) and a multi-size ICO (for the
+// desktop/tray icon).
 //
-// Usage:  node tools/render-icon.cjs <favicon.svg> <outDir>
+// The source may be any whale SVG (e.g. the official website favicon). The whale
+// is ALWAYS forced to the DeepSeek brand blue, regardless of the source's own
+// fill, so the app icon stays on-brand.
+//
+// Usage:  node tools/render-icon.cjs <source.svg> <outDir>
 //
 // Depends on `sharp`, which is already present under app/node_modules.
 const fs = require('fs');
@@ -14,8 +18,12 @@ const BLUE = '#4D6BFE'; // DeepSeek brand blue
 
 async function render(svgSource, size) {
   let svg = fs.readFileSync(svgSource, 'utf8');
-  // Fill the whale in DeepSeek blue (drop the prefers-color-scheme media query).
-  svg = svg.replace(/<style>[\s\S]*?<\/style>/, `<style>path { fill: ${BLUE}; }</style>`);
+  // Force the whale to the brand blue, unconditionally: drop any pre-existing
+  // <style> (e.g. prefers-color-scheme media queries, or a style that sets a
+  // different color) and inject our own rule. A CSS rule in <style> overrides
+  // an inline fill attribute, so this wins regardless of the source.
+  svg = svg.replace(/<style>[\s\S]*?<\/style>/g, '');
+  svg = svg.replace(/<svg([^>]*)>/, `<svg$1><style>path { fill: ${BLUE}; }</style>`);
   // Rasterize at the exact target size (no upscale blur).
   svg = svg.replace(/width="[^"]*"/, `width="${size}"`).replace(/height="[^"]*"/, `height="${size}"`);
   return sharp(Buffer.from(svg)).png().toBuffer();
