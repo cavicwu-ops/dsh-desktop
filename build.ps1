@@ -70,6 +70,12 @@ if (Test-Path $logo) {
 }
 
 Write-Host "==> Building launcher and uninstaller" -ForegroundColor Cyan
+# Always start from a clean payload staging dir. Copy-Item -Recurse only adds
+# files that exist in the source, so leftover subdirs in _payload from a
+# previous interrupted build would silently survive into payload.zip and break
+# installs (symptom: @deepseek-ai/* ends up nested under
+# app/node_modules/node_modules/@deepseek-ai/ instead of at top level).
+if (Test-Path $payload) { Remove-Item $payload -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $payload, $outDir | Out-Null
 Make-Res 'launcher' 'DeepSeek Harness Launcher' 'DeepSeekHarness.exe'
 go build -trimpath -ldflags "-s -w -H=windowsgui" -o (Join-Path $payload 'DeepSeekHarness.exe') ./launcher
@@ -91,6 +97,39 @@ New-Item -ItemType Directory -Force -Path (Join-Path $payload 'app') | Out-Null
 Copy-Item (Join-Path $appDir 'node_modules') (Join-Path $payload 'app\node_modules') -Recurse -Force
 Copy-Item (Join-Path $appDir 'package.json') (Join-Path $payload 'app\package.json') -Force
 
+# Trim dev-only files from the copied node_modules: source maps, TypeScript
+# source/declarations, debug symbols, docs and C/C++ source are never needed at
+# runtime. This cuts ~130 MB and ~20k files, shrinking the installer and making
+# installation (extraction + Defender scan) noticeably faster.
+Write-Host "==> Trimming non-runtime files" -ForegroundColor Cyan
+$trimExt = @('.map','.pdb','.ts','.mts','.cts','.md','.cc','.h','.hh','.hpp','.c','.cpp')
+$beforeFiles = (Get-ChildItem (Join-Path $payload 'app\node_modules') -Recurse -File -ErrorAction SilentlyContinue).Count
+Get-ChildItem (Join-Path $payload 'app\node_modules') -Recurse -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Extension -in $trimExt } |
+    Remove-Item -Force -ErrorAction SilentlyContinue
+$afterFiles = (Get-ChildItem (Join-Path $payload 'app\node_modules') -Recurse -File -ErrorAction SilentlyContinue).Count
+Write-Host ("    files: {0} -> {1} (removed {2})" -f $beforeFiles, $afterFiles, ($beforeFiles - $afterFiles))
+
+# Web assets: make the Chrome app window / browser tab show a high-res blue
+# whale. The bundled favicon is a black 50x50 SVG, which renders muddy; give
+# Chrome crisp PNG icons (192/512) via the manifest + index.html instead.
+$distDir = Join-Path $payload 'app\node_modules\@deepseek-ai\dsh-web-frontend\dist'
+if (Test-Path $distDir) {
+    Copy-Item (Join-Path $assets 'logo-blue.svg') (Join-Path $distDir 'favicon.svg') -Force
+    Copy-Item (Join-Path $assets 'icon-192.png') (Join-Path $distDir 'icon-192.png') -Force -ErrorAction SilentlyContinue
+    Copy-Item (Join-Path $assets 'icon-512.png') (Join-Path $distDir 'icon-512.png') -Force -ErrorAction SilentlyContinue
+    Copy-Item (Join-Path $assets 'manifest.webmanifest') (Join-Path $distDir 'manifest.webmanifest') -Force -ErrorAction SilentlyContinue
+    $indexHtml = Join-Path $distDir 'index.html'
+    if (Test-Path $indexHtml) {
+        $html = Get-Content $indexHtml -Raw
+        $old = '<link rel="icon" type="image/svg+xml" href="/favicon.svg" />'
+        $new = $old + "`r`n    " + '<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />' + "`r`n    " + '<link rel="icon" type="image/png" sizes="512x512" href="/icon-512.png" />'
+        $html = $html.Replace($old, $new)
+        Set-Content $indexHtml -Value $html -NoNewline
+    }
+    Write-Host "    swapped web favicon + manifest + PNG icons" -ForegroundColor Cyan
+}
+
 Write-Host "==> Compressing payload" -ForegroundColor Cyan
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 # bsdtar (built into Windows) produces the zip; fast and handles long paths.
@@ -106,8 +145,10 @@ go build -trimpath -ldflags "-s -w -H=windowsgui" -o $setupPath ./installer
 if ($LASTEXITCODE -ne 0) { throw "installer build failed" }
 Pop-Location
 
-# Clean up the staging payload dir (keep the zip and exe).
-Remove-Item $payload -Recurse -Force -ErrorAction SilentlyContinue
+# Clean up the staging payload dir in the background so Defender's on-access
+# scan of the large node_modules tree doesn't block the build from finishing.
+Start-Process powershell.exe -WindowStyle Hidden -ArgumentList `
+    "-NoProfile", "-Command", "Remove-Item '$payload' -Recurse -Force -ErrorAction SilentlyContinue"
 
 $setupMB = [math]::Round((Get-Item $setupPath).Length / 1MB, 1)
 Write-Host ""

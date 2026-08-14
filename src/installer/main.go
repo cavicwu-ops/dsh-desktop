@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -163,12 +164,27 @@ func main() {
 
 	// Stop a running instance before overwriting files.
 	killApp()
-	_ = os.RemoveAll(target) // clean install for simplicity & reproducibility
+
+	// Extract into a FRESH staging directory (never over a previous install)
+	// and then atomically swap it into place. This eliminates the classic
+	// failure where the old install's node.exe is still held open by a
+	// lingering process when RemoveAll runs: the delete-pending file blocks
+	// the in-place O_TRUNC overwrite and hangs the installer at a fixed
+	// percentage. Writing to a brand-new dir can never hit that lock.
+	staging := target + ".pending"
+	_ = os.RemoveAll(staging)
+	if err := os.MkdirAll(staging, 0o755); err != nil {
+		errorBox("安装失败", "无法创建临时目录：\n\n"+err.Error())
+		return
+	}
 
 	if silent {
-		progress := &atomic.Int64{}
-		if err := extractPayload(target, progress); err != nil {
-			_ = os.RemoveAll(target)
+		if err := extractPayload(staging, &atomic.Int64{}); err != nil {
+			_ = os.RemoveAll(staging)
+			os.Exit(1)
+		}
+		if err := swapIntoPlace(target, staging); err != nil {
+			_ = os.RemoveAll(staging)
 			os.Exit(1)
 		}
 		if err := createShortcuts(target); err != nil {
@@ -182,7 +198,7 @@ func main() {
 
 	progress := &atomic.Int64{}
 	doneCh := make(chan error, 1)
-	go func() { doneCh <- extractPayload(target, progress) }()
+	go func() { doneCh <- extractPayload(staging, progress) }()
 
 	hwnd, static := createProgressWindow()
 	procSetTimer.Call(uintptr(hwnd), 1, 100, 0)
@@ -219,13 +235,18 @@ loop:
 	procDestroyWindow.Call(uintptr(hwnd))
 
 	if cancelled {
-		_ = os.RemoveAll(target)
+		_ = os.RemoveAll(staging)
 		errorBox("安装已取消", "安装已被取消。")
 		return
 	}
 	if extractErr != nil {
-		_ = os.RemoveAll(target)
+		_ = os.RemoveAll(staging)
 		errorBox("安装失败", "解压文件失败：\n\n"+extractErr.Error())
+		return
+	}
+	if err := swapIntoPlace(target, staging); err != nil {
+		_ = os.RemoveAll(staging)
+		errorBox("安装失败", "写入安装目录失败：\n\n"+err.Error())
 		return
 	}
 
@@ -357,9 +378,74 @@ func launchApp(target string) {
 }
 
 func killApp() {
-	cmd := exec.Command("taskkill", "/IM", exeName, "/F")
+	// Stop any running instance AND its entire process tree. The /T flag is
+	// essential: the launcher spawns a `node …/dsh/lib/bin.js web` child that
+	// holds runtime/node.exe (and the node_modules tree) open. A plain
+	// `taskkill /IM DeepSeekHarness.exe` leaves that node process orphaned,
+	// which then blocks re-installation — the locked node.exe cannot be
+	// overwritten during payload extraction, so the install aborts mid-node.
+	cmd := exec.Command("taskkill", "/IM", exeName, "/T", "/F")
 	cmd.SysProcAttr = &windows.SysProcAttr{HideWindow: true}
 	_ = cmd.Run()
+
+	// Also clean up any node server orphaned by a previous run (e.g. the
+	// launcher was hard-killed before it could tear the server down, or it
+	// already exited leaving the node child running). Match by command line
+	// so unrelated node.exe processes are left alone.
+	killOrphanedServer()
+}
+
+// killOrphanedServer terminates node.exe processes hosting the dsh web server,
+// identified by their command line. This catches the case where the launcher
+// already exited but its node child is still running and locking the install
+// directory's node.exe / node_modules.
+func killOrphanedServer() {
+	script := `Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" | ` +
+		`Where-Object { $_.CommandLine -like '*dsh\lib\bin.js web*' } | ` +
+		`ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`
+	c := exec.Command("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script)
+	c.SysProcAttr = &windows.SysProcAttr{HideWindow: true}
+	_ = c.Run()
+}
+
+// swapIntoPlace promotes a freshly-extracted staging directory to the real
+// install location. Extraction always happens in a brand-new staging dir, so it
+// can never block on a file locked by a previous install. The only
+// lock-sensitive step is clearing the old install, which we make robust:
+// retry killApp + RemoveAll (taskkill is async, handles need a moment to
+// release), and if a stubborn file remains, move the old dir aside so the fresh
+// install can still take its place.
+func swapIntoPlace(target, staging string) error {
+	if dirExists(target) {
+		for i := 0; i < 15; i++ {
+			killApp()
+			time.Sleep(400 * time.Millisecond)
+			_ = os.RemoveAll(target)
+			if !dirExists(target) {
+				break
+			}
+		}
+		// Last resort: a non-installer process may still hold a file. Move the
+		// old dir aside so the fresh install can land; cleanup happens async.
+		if dirExists(target) {
+			old := target + ".old"
+			_ = os.RemoveAll(old)
+			_ = os.Rename(target, old)
+		}
+	}
+	if err := os.Rename(staging, target); err != nil {
+		// Clear any leftover and try once more.
+		_ = os.RemoveAll(target)
+		if err2 := os.Rename(staging, target); err2 != nil {
+			return err2
+		}
+	}
+	// Reclaim disk space from a moved-aside old install without blocking.
+	go func() {
+		time.Sleep(3 * time.Second)
+		_ = os.RemoveAll(target + ".old")
+	}()
+	return nil
 }
 
 func runPowerShellScript(script string, args ...string) error {

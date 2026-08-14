@@ -13,3 +13,6 @@
 # Go toolchain caches redirected into the repo by build.ps1
 /.go/
 /.go-build/
+
+# Debugging screenshots / temporary artifacts
+/assets/ScreenShot.png

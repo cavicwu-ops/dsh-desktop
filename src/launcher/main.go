@@ -38,6 +38,7 @@ var (
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
 	procGetModuleHandleW    = kernel32.NewProc("GetModuleHandleW")
+	procCreateMutexW        = kernel32.NewProc("CreateMutexW")
 	procRegisterClassExW    = user32.NewProc("RegisterClassExW")
 	procCreateWindowExW     = user32.NewProc("CreateWindowExW")
 	procDefWindowProcW      = user32.NewProc("DefWindowProcW")
@@ -142,12 +143,61 @@ type msg struct {
 
 func utf16(s string) *uint16 { p, _ := windows.UTF16PtrFromString(s); return p }
 
+// findDshBin locates @deepseek-ai/dsh/lib/bin.js under the given node_modules
+// root, handling the npm edge case where the package lives in a nested
+// node_modules subtree because dedupe could not flatten it. Returns "" on miss.
+//
+// Strategy: prefer the shallowest match (top-level @deepseek-ai) since that is
+// where it lands when npm install --dedupe works. Walk the tree top-down
+// otherwise, bounded by a small depth cap to avoid pathological scans.
+func findDshBin(nodeModulesRoot string) string {
+	targetSuffix := filepath.Join("@deepseek-ai", "dsh", "lib", "bin.js")
+	// Pass 1: shallow BFS for the top-level location.
+	type queueItem struct {
+		dir   string
+		depth int
+	}
+	queue := []queueItem{{filepath.Clean(nodeModulesRoot), 0}}
+	const maxDepth = 6 // npm nesting rarely goes past a handful of levels.
+	for len(queue) > 0 {
+		head := queue[0]
+		queue = queue[1:]
+		if head.depth > maxDepth {
+			continue
+		}
+		candidate := filepath.Join(head.dir, targetSuffix)
+		if fileExists(candidate) {
+			return candidate
+		}
+		entries, err := os.ReadDir(head.dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				queue = append(queue, queueItem{filepath.Join(head.dir, e.Name()), head.depth + 1})
+			}
+		}
+	}
+	return ""
+}
+
 // ---------------------------------------------------------------------------
 // App logic
 // ---------------------------------------------------------------------------
 
 func main() {
 	runtime.LockOSThread()
+
+	// Single instance: if another launcher is already running (double-click on
+	// the shortcut), don't spawn a second server + tray icon — just raise the
+	// UI and exit. The mutex handle is kept open for the process lifetime.
+	hMutex, _, mutexErr := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(utf16(`Local\DeepSeekHarnessLauncher`))))
+	if mutexErr == windows.ERROR_ALREADY_EXISTS {
+		_ = openBrowser(baseURL)
+		return
+	}
+	_ = hMutex // keep the mutex owned until process exit
 
 	exe, err := os.Executable()
 	if err != nil {
@@ -156,13 +206,19 @@ func main() {
 	appDir := filepath.Dir(exe)
 
 	nodePath := filepath.Join(appDir, "runtime", "node.exe")
-	dshBin := filepath.Join(appDir, "app", "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js")
+	// bin.js may live at either of these paths (npm sometimes nests @deepseek-ai
+	// under node_modules/node_modules/... when dedupe can't fully flatten it):
+	//   app/node_modules/@deepseek-ai/dsh/lib/bin.js            (deduped, preferred)
+	//   app/node_modules/node_modules/.../@deepseek-ai/dsh/lib/bin.js  (nested)
+	// Locate whichever exists so the launcher never false-positives as
+	// "installation incomplete" on a working install.
+	dshBin := findDshBin(filepath.Join(appDir, "app", "node_modules"))
 
 	if !fileExists(nodePath) {
 		fatalBox("安装不完整", "找不到运行时 node.exe，请重新安装 DeepSeek Harness。\n路径："+nodePath)
 	}
-	if !fileExists(dshBin) {
-		fatalBox("安装不完整", "找不到 DeepSeek Harness 程序文件，请重新安装。\n路径："+dshBin)
+	if dshBin == "" {
+		fatalBox("安装不完整", "找不到 DeepSeek Harness 程序文件，请重新安装。\n已搜索："+filepath.Join(appDir, "app", "node_modules"))
 	}
 
 	// If the server is already up (e.g. launched twice), just reopen the UI.
@@ -367,12 +423,15 @@ func runTray(appDir string, pid int, exited <-chan struct{}, logger *log.Logger)
 		return
 	}
 
+	// Use a regular hidden top-level window (0-size, never shown) rather than a
+	// message-only window: Shell_NotifyIcon callbacks are not reliably delivered
+	// to HWND_MESSAGE windows on some Windows versions.
 	hwnd, _, _ := procCreateWindowExW.Call(
 		0,
 		uintptr(unsafe.Pointer(utf16(className))),
 		uintptr(unsafe.Pointer(utf16(appName))),
 		0, 0, 0, 0, 0,
-		hwndMessage,
+		0,
 		0,
 		uintptr(instance),
 		0,
@@ -417,7 +476,10 @@ func addTrayIcon() {
 		hIcon:            activeIcon,
 	}
 	copy(nid.szTip[:], tip)
-	procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
+	addRet, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
+	if activeLog != nil {
+		activeLog.Printf("tray: Shell_NotifyIcon NIM_ADD ret=%d hWnd=0x%x icon=0x%x", addRet, uintptr(trayHWND), uintptr(activeIcon))
+	}
 	// Mark as Vista+ so larger icons and richer tooltips render correctly.
 	nid.uVersion = 4
 	procShellNotifyIconW.Call(nimSetVers, uintptr(unsafe.Pointer(&nid)))
@@ -435,10 +497,16 @@ func delTrayIcon() {
 func wndProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
 	switch m {
 	case wmTrayIcon:
-		switch lp {
-		case wmRButtonUp, wmRButtonDown, wmContextMenu:
+		if activeLog != nil {
+			activeLog.Printf("tray: callback msg=0x%x lParam=0x%x", m, lp)
+		}
+		// NOTIFYICON_VERSION_4 packs the mouse message into the LOWORD of
+		// lParam and the modifier keys into the HIWORD (e.g. MK_LBUTTON =
+		// 0x0001 -> 0x00010000). Mask to the low 16 bits before comparing.
+		switch uint32(lp) & 0xFFFF {
+		case wmContextMenu, wmRButtonUp, wmRButtonDown:
 			showTrayMenu()
-		case wmLButtonUp, wmLButtonDown:
+		case wmLButtonUp:
 			_ = openBrowser(baseURL)
 		}
 	case wmCommand:

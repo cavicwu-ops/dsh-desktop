@@ -16,7 +16,7 @@ const sharp = require('sharp');
 const ICO_SIZES = [256, 64, 48, 32, 16];
 const BLUE = '#4D6BFE'; // DeepSeek brand blue
 
-async function render(svgSource, size) {
+async function renderSvg(svgSource, size) {
   let svg = fs.readFileSync(svgSource, 'utf8');
   // Force the whale to the brand blue, unconditionally: drop any pre-existing
   // <style> (e.g. prefers-color-scheme media queries, or a style that sets a
@@ -27,6 +27,14 @@ async function render(svgSource, size) {
   // Rasterize at the exact target size (no upscale blur).
   svg = svg.replace(/width="[^"]*"/, `width="${size}"`).replace(/height="[^"]*"/, `height="${size}"`);
   return sharp(Buffer.from(svg)).png().toBuffer();
+}
+
+// Render one icon entry at the given size. The SVG is rasterized once at a
+// high base resolution and then downscaled with a high-quality filter, which
+// keeps the whale's fine curves crisp at 16/32px (direct SVG rasterization at
+// tiny sizes renders them muddy).
+async function render(svgSource, base, size) {
+  return sharp(base).resize(size, size, { kernel: sharp.kernel.lanczos3 }).png().toBuffer();
 }
 
 function packIco(entries) {
@@ -63,16 +71,23 @@ async function main() {
   }
   fs.mkdirSync(outDir, { recursive: true });
 
-  const big = await render(svgSource, 512);
+  const big = await renderSvg(svgSource, 512);
   fs.writeFileSync(path.join(outDir, 'DeepSeekHarness.png'), big);
 
   const entries = [];
   for (const s of ICO_SIZES) {
-    entries.push({ size: s, buf: await render(svgSource, s) });
+    entries.push({ size: s, buf: await render(svgSource, big, s) });
   }
   fs.writeFileSync(path.join(outDir, 'DeepSeekHarness.ico'), packIco(entries));
 
-  console.log(`wrote DeepSeekHarness.png (512) and DeepSeekHarness.ico (${ICO_SIZES.join('/')})`);
+  // High-res PNGs for the Chrome/PWA app-window and taskbar icon (Chrome
+  // renders these much more crisply than the 50x50 SVG favicon).
+  fs.writeFileSync(path.join(outDir, 'icon-192.png'),
+    await sharp(big).resize(192, 192, { kernel: sharp.kernel.lanczos3 }).png().toBuffer());
+  fs.writeFileSync(path.join(outDir, 'icon-512.png'),
+    await sharp(big).resize(512, 512, { kernel: sharp.kernel.lanczos3 }).png().toBuffer());
+
+  console.log(`wrote DeepSeekHarness.png (512), DeepSeekHarness.ico (${ICO_SIZES.join('/')}), icon-192.png, icon-512.png`);
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });
