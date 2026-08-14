@@ -59,8 +59,9 @@ func main() {
 }
 
 type icoEntry struct {
-	width, height, planes, bitcnt uint8
-	size, offset                  uint32
+	width, height  uint8
+	planes, bitcnt uint16 // WORD per ICONDIRENTRY — must be 2 bytes, not 1
+	size, offset   uint32
 }
 
 func writeICO(path string, entries []icoEntry, blobs [][]byte) error {

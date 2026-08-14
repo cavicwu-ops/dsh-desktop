@@ -64,12 +64,15 @@ const (
 	lrLoadFromFile = 0x00000010
 	lrDefaultSize  = 0x00000040
 
-	wmCommand    = 0x0111
-	wmDestroy    = 0x0002
-	wmClose      = 0x0010
-	wmLButtonUp  = 0x0202
-	wmRButtonUp  = 0x0205
-	wmTrayIcon   = 0x8000 + 1 // WM_APP + 1
+	wmCommand     = 0x0111
+	wmDestroy     = 0x0002
+	wmClose       = 0x0010
+	wmContextMenu = 0x007B
+	wmLButtonDown = 0x0201
+	wmLButtonUp   = 0x0202
+	wmRButtonDown = 0x0204
+	wmRButtonUp   = 0x0205
+	wmTrayIcon    = 0x8000 + 1 // WM_APP + 1
 
 	nimAdd     = 0x0
 	nimDelete  = 0x2
@@ -169,6 +172,10 @@ func main() {
 		return
 	}
 
+	// Relocate data left behind by the pre-fix path bug before touching the
+	// (now-correct) data/log directories.
+	migrateOldDataDir()
+
 	logDir := filepath.Join(localAppData(), "DeepSeekHarness", "logs")
 	_ = os.MkdirAll(logDir, 0o755)
 	logPath := filepath.Join(logDir, "server.log")
@@ -253,6 +260,23 @@ func portUp(addr string) bool {
 }
 
 func openBrowser(url string) error {
+	// Open the UI in a dedicated app window (no tabs / address bar), like a
+	// Chrome installed-app. Prefer Chrome, then Edge, then the default browser.
+	candidates := []string{
+		`C:\Program Files\Google\Chrome\Application\chrome.exe`,
+		`C:\Program Files (x86)\Google\Chrome\Application\chrome.exe`,
+		filepath.Join(os.Getenv("LOCALAPPDATA"), `Google\Chrome\Application\chrome.exe`),
+		`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`,
+		`C:\Program Files\Microsoft\Edge\Application\msedge.exe`,
+	}
+	for _, exe := range candidates {
+		if exe == "" || !fileExists(exe) {
+			continue
+		}
+		if err := windows.ShellExecute(0, utf16("open"), utf16(exe), utf16("--app="+url), nil, windows.SW_SHOWNORMAL); err == nil {
+			return nil
+		}
+	}
 	return windows.ShellExecute(0, utf16("open"), utf16(url), nil, nil, windows.SW_SHOWNORMAL)
 }
 
@@ -267,13 +291,36 @@ func fileExists(p string) bool {
 	return err == nil && !info.IsDir()
 }
 
+func dirExists(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && info.IsDir()
+}
+
 func localAppData() string {
-	dir, err := os.UserCacheDir()
-	if err == nil {
-		// UserCacheDir -> %LOCALAPPDATA% on Windows.
-		return filepath.Dir(dir)
+	// Return %LOCALAPPDATA% verbatim. A pre-fix version called filepath.Dir on
+	// the result, which wrongly stripped the "Local" segment and sent all
+	// data/logs to %USERPROFILE%\AppData instead.
+	if local := os.Getenv("LOCALAPPDATA"); local != "" {
+		return local
 	}
-	return os.Getenv("LOCALAPPDATA")
+	if dir, err := os.UserCacheDir(); err == nil {
+		return dir
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, "AppData", "Local")
+}
+
+// migrateOldDataDir relocates data written by pre-fix launchers, which resolved
+// the app-data root one level too high (…\AppData instead of …\AppData\Local).
+// One-time and best-effort; it is only called after the install/upgrade path has
+// already stopped any running instance, so the files are not locked.
+func migrateOldDataDir() {
+	appRoot := filepath.Join(localAppData(), "DeepSeekHarness")
+	oldRoot := filepath.Join(filepath.Dir(localAppData()), "DeepSeekHarness")
+	if oldRoot == appRoot || !dirExists(oldRoot) || dirExists(appRoot) {
+		return
+	}
+	_ = os.Rename(oldRoot, appRoot)
 }
 
 // ---------------------------------------------------------------------------
@@ -384,8 +431,10 @@ func wndProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
 	switch m {
 	case wmTrayIcon:
 		switch lp {
-		case wmLButtonUp, wmRButtonUp:
+		case wmRButtonUp, wmRButtonDown, wmContextMenu:
 			showTrayMenu()
+		case wmLButtonUp, wmLButtonDown:
+			_ = openBrowser(baseURL)
 		}
 	case wmCommand:
 		switch uint32(wp) {
@@ -394,6 +443,12 @@ func wndProc(hwnd uintptr, m uint32, wp, lp uintptr) uintptr {
 		case menuQuit:
 			quitTray()
 		}
+	case wmClose:
+		// The server-exit watcher posts WM_CLOSE; tear the tray icon down so a
+		// stale icon is not left behind.
+		delTrayIcon()
+		procDestroyWindow.Call(uintptr(trayHWND))
+		return 0
 	case wmDestroy:
 		procPostQuitMessage.Call(0)
 		return 0
